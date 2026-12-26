@@ -45,7 +45,7 @@ build_ffmpeg() {
     local ABI=$1
     local PREFIX="$ROOT/prebuilt/ffmpeg/$ABI"
     [ -d "$PREFIX/lib" ] && { ok "ffmpeg $ABI cacheado"; return; }
-    c "Compilando FFmpeg $FFMPEG_VER para $ABI (~10 min primera vez)"
+    c "Compilando FFmpeg $FFMPEG_VER para$ABI (~10 min primera vez)"
 
     [ -d "$ROOT/ffmpeg-src" ] || \
         git clone --depth 1 -b "$FF_BRANCH" https://git.ffmpeg.org/ffmpeg.git "$ROOT/ffmpeg-src"
@@ -117,107 +117,4 @@ build_engine() {
     # Compilar apenas o core e HIDL (sem AIDL que precisa de headers AOSP)
     if ninja -C "$BUILDDIR" vcam_hidl vcam_core || ninja -C "$BUILDDIR" all; then
         cp -f "$BUILDDIR/"*.so                        "$ENGDIR/" 2>/dev/null || true
-        cp -f "$BUILDDIR/"*.a                         "$ENGDIR/" 2>/dev/null || true
-        # libc++_shared do build
-        find "$BUILDDIR" -name "libc++_shared.so" -exec cp -f {} "$ENGDIR/" \;
-        ok "motor $ABI → module/engine/$ABI/"
-    else
-        err "ERROR: Falló compilación nativa."
-    fi
-}
-
-# ============================================================
-# FASE 1.5 — Generar C++ desde AIDL (Clonando solo interfaces AOSP)
-# ============================================================
-build_aidl() {
-    local AIDL_OUT="$ROOT/native/aidl_gen"
-    [ -d "$AIDL_OUT/src" ] && return
-
-    c "Descargando interfaces AOSP (shallow clone)..."
-    mkdir -p "$ROOT/aosp"
-    [ -d "$ROOT/aosp/hardware_interfaces" ] || git clone --depth 1 https://android.googlesource.com/platform/hardware/interfaces "$ROOT/aosp/hardware_interfaces" >/dev/null 2>&1
-    [ -d "$ROOT/aosp/system_interfaces" ] || git clone --depth 1 https://android.googlesource.com/platform/system/hardware/interfaces "$ROOT/aosp/system_interfaces" >/dev/null 2>&1
-
-    c "Generando código C++ NDK desde AIDL..."
-    mkdir -p "$AIDL_OUT/include" "$AIDL_OUT/src"
-    local AIDL_BIN="$SDK_DIR/build-tools/34.0.0/aidl"
-
-    local AIDL_INC="-I$ROOT/aosp/hardware_interfaces/camera/provider/aidl -I$ROOT/aosp/hardware_interfaces/camera/device/aidl -I$ROOT/aosp/hardware_interfaces/camera/common/aidl -I$ROOT/aosp/hardware_interfaces/graphics/common/aidl"
-
-    find "$ROOT/aosp/hardware_interfaces/camera" "$ROOT/aosp/hardware_interfaces/graphics/common" -name "*.aidl" -type f | while read -r f; do
-        "$AIDL_BIN" --lang=ndk $AIDL_INC -h "$AIDL_OUT/include" -o "$AIDL_OUT/src" "$f" 2>/dev/null || true
-    done
-    ok "Bindings AIDL generados en native/aidl_gen"
-}
-
-if [ "$ONLY_APK" = false ]; then
-    # build_aidl  # Desabilitado: requer headers AOSP completos
-    for ABI in "${ABIS[@]}"; do build_engine "$ABI"; done
-fi
-
-# ============================================================
-# FASE 3 — Empaquetar módulo Magisk/KernelSU
-# ============================================================
-c "Empaquetando módulo Magisk/KernelSU"
-MODSTAGE="$OUT/module-stage"
-rm -rf "$MODSTAGE"
-mkdir -p "$MODSTAGE/engine"
-cp -r "$ROOT/module/engine/."            "$MODSTAGE/engine/"
-cp    "$ROOT/module/module.prop"         "$MODSTAGE/"
-cp    "$ROOT/module/customize.sh"        "$MODSTAGE/"
-cp    "$ROOT/module/service.sh"          "$MODSTAGE/"
-[ -f "$ROOT/module/sepolicy.rule" ] && \
-cp    "$ROOT/module/sepolicy.rule"        "$MODSTAGE/"
-
-# fixes de permisos
-find "$MODSTAGE" -exec chmod 644 {} \; 2>/dev/null
-find "$MODSTAGE/engine" -type f \( -name "*.so" -o -name "vcam_*" \) -exec chmod 755 {} \;
-chmod 755 "$MODSTAGE/customize.sh" "$MODSTAGE/service.sh"
-
-sed -i "s/^version=.*/version=v$VERSION/" "$MODSTAGE/module.prop"
-
-ZIP="$OUT/vcam-v$VERSION-module.zip"
-rm -f "$ZIP"
-( cd "$MODSTAGE" && zip -r -9 "$ZIP" . -x "*.DS_Store" >/dev/null )
-ok "Módulo → $ZIP"
-
-# ============================================================
-# FASE 4 — Integrar ZIP en el APK y compilar
-# ============================================================
-if [ "$ONLY_MODULE" = false ]; then
-    c "Integrando Módulo ZIP dentro de la APK..."
-    mkdir -p "$ROOT/app/src/main/assets"
-    cp -f "$ZIP" "$ROOT/app/src/main/assets/vcam-module.zip"
-
-    c "Compilando APK de control"
-    # keystore autogenerado si no existe
-    if [ ! -f "$ROOT/app/keystore.jks" ]; then
-        keytool -genkeypair -v \
-            -keystore "$ROOT/app/keystore.jks" \
-            -alias vcam -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass vcam123 -keypass vcam123 \
-            -dname "CN=VCam, OU=Dev, O=vcam, C=ES" >/dev/null 2>&1
-        ok "keystore.jks autogenerado (pass: vcam123) — REEMPLÁZALO para producción"
-    fi
-    ( cd "$ROOT" && ./gradlew :app:assembleRelease --no-daemon -q ) \
-        || err "gradle falló"
-    APK=$(find "$ROOT/app/build/outputs/apk" -name "*release*.apk" | head -1)
-    [ -n "$APK" ] || err "APK no encontrado"
-    cp -f "$APK" "$OUT/VCam-$VERSION-release.apk"
-    ok "APK → out/VCam-$VERSION-release.apk"
-fi
-
-# ============================================================
-# RESUMEN
-# ============================================================
-echo ""
-echo -e "\033[1;33m╔════════════════════════════════════════════════╗"
-echo -e "║  VCam v$VERSION — build completo                  ║"
-echo -e "╠════════════════════════════════════════════════╣"
-ls -lh "$OUT"/*.zip "$OUT"/*.apk 2>/dev/null | awk '{printf "║  %-45s %8s ║\n", $NF, $5}'
-echo -e "╚════════════════════════════════════════════════╝\033[0m"
-echo ""
-echo "  1. Instala vcam-v$VERSION-module.zip en Magisk/KernelSU (desde storage)"
-echo "  2. Instala VCam-$VERSION-release.apk"
-echo "  3. Abre VCam → selecciona fuente → START INJECTION"
-echo ""
+        cp -f "$BUILDDIR
